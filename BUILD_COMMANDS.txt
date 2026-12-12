@@ -1,0 +1,2 @@
+lint: for f in game/js/*.js game/tests/*.js; do node --check "$f" || exit 1; done
+smoke: node game/tests/smoke.js

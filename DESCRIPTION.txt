@@ -1,0 +1,1 @@
+Top-down combat racer with eight power-ups. Final set: 21 events, 17 circuits and 12 cars.

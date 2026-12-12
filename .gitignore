@@ -1,0 +1,14 @@
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.windsurf/
+.devin/
+node_modules/
+__pycache__/
+*.pyc
+.env
+dist/
+build/
+target/
+*.log
