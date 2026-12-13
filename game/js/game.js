@@ -1,12 +1,20 @@
 'use strict';
+// Pocket Powerup Racer — browser shell. Canvas fills the window.
 (function () {
   const canvas = document.getElementById('game');
   const ctx = canvas.getContext('2d');
-  const VW = 960, VH = 640;
-  canvas.width = VW; canvas.height = VH;
   const s = SIM.create();
   const keys = {};
   let last = 0;
+
+  function fit() {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.round(canvas.clientWidth * dpr));
+    canvas.height = Math.max(1, Math.round(canvas.clientHeight * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  fit();
+  addEventListener('resize', fit);
 
   addEventListener('keydown', e => {
     const k = e.key.toLowerCase();
@@ -44,7 +52,7 @@
         fire: keys[' '] || keys['x'] || keys['j'],
       }, dt);
     }
-    RENDER.draw(ctx, s, VW, VH);
+    RENDER.draw(ctx, s, canvas.clientWidth, canvas.clientHeight);
   }
   requestAnimationFrame(frame);
 })();
