@@ -1,245 +1,211 @@
-/* fx.js — shared 2D drawing helpers: color utils, glow sprites, particles,
-   vignette/lighting, outlined text, bars, reduced-motion flag.
-   Vanilla JS, no dependencies. Each game ships its own copy. */
+'use strict';
+/**
+ * Canvas helpers shared by the renderer: sharp full-window scaling, cached
+ * layers, soft light, particles, text and panels. Drawing only; it never
+ * touches game rules. Coordinates are stage units (the size given to begin()).
+ */
 (function (root) {
-  'use strict';
-  const FX = {};
+  const TAU = Math.PI * 2;
+  const MAX_PIXEL_RATIO = 2;
+  const MAX_PARTICLES = 420;
+  const MAX_FRAME = 0.05;
+  const calmQuery = root.matchMedia ? root.matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
 
-  // ---------- math ----------
-  FX.clamp = (v, a, b) => v < a ? a : v > b ? b : v;
-  FX.lerp = (a, b, t) => a + (b - a) * t;
-  FX.dist = (x1, y1, x2, y2) => Math.hypot(x2 - x1, y2 - y1);
-  FX.angLerp = (a, b, t) => {
-    let d = b - a;
-    while (d > Math.PI) d -= Math.PI * 2;
-    while (d < -Math.PI) d += Math.PI * 2;
-    return a + d * t;
-  };
+  const view = { x: 0, y: 0, w: 0, h: 0, k: 1, t: 0, dt: 0, calm: false };
+  const layers = new Map();
+  const glows = new Map();
+  const memory = new WeakMap();
+  let parts = [];
+  let last = 0;
 
-  // ---------- color ----------
-  function parseHex(c) {
-    c = (c || '#888').replace('#', '');
-    if (c.length === 3) c = c.split('').map(ch => ch + ch).join('');
-    const n = parseInt(c, 16);
-    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-  }
-  FX.rgb = parseHex;
-  FX.rgba = (c, a) => { const [r, g, b] = parseHex(c); return `rgba(${r},${g},${b},${a})`; };
-  FX.mix = (c1, c2, t) => {
-    const a = parseHex(c1), b = parseHex(c2);
-    return `rgb(${Math.round(FX.lerp(a[0], b[0], t))},${Math.round(FX.lerp(a[1], b[1], t))},${Math.round(FX.lerp(a[2], b[2], t))})`;
-  };
-  // f: -1 darken .. +1 lighten (mix toward black/white)
-  FX.shade = (c, f) => f < 0 ? FX.mix(c, '#000000', -f) : FX.mix(c, '#ffffff', f);
-
-  // ---------- rng ----------
-  FX.rng = function (seed) {
-    let a = seed >>> 0;
-    return function () {
-      a |= 0; a = (a + 0x6D2B79F5) | 0;
-      let t = Math.imul(a ^ (a >>> 15), 1 | a);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-  };
-
-  // ---------- reduced motion ----------
-  let rmOverride = null;
-  try { rmOverride = root.localStorage && root.localStorage.getItem('fx:rm'); } catch (e) { }
-  FX.reducedMotion = function () {
-    if (rmOverride === '1') return true;
-    if (rmOverride === '0') return false;
-    return typeof root.matchMedia === 'function' &&
-      root.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  };
-  FX.motion = function () { return FX.reducedMotion() ? 0 : 1; };
-  if (typeof root.addEventListener === 'function') {
-    root.addEventListener('keydown', function (e) {
-      if (e.key !== 'm' && e.key !== 'M') return;
-      const tag = (e.target && e.target.tagName) || '';
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-      try {
-        root.localStorage.setItem('fx:rm', FX.reducedMotion() ? '0' : '1');
-        rmOverride = root.localStorage.getItem('fx:rm');
-      } catch (err) { }
-    });
+  /**
+   * Starts a frame. Sizes the canvas to the window and maps a vw x vh stage to
+   * its centre. The returned view covers the whole window, so backdrops can be
+   * drawn past the stage edges instead of leaving bars.
+   */
+  function begin(ctx, vw, vh) {
+    const c = ctx.canvas, ratio = Math.min(MAX_PIXEL_RATIO, root.devicePixelRatio || 1);
+    const pw = Math.max(1, Math.round(root.innerWidth * ratio)), ph = Math.max(1, Math.round(root.innerHeight * ratio));
+    if (c.width !== pw || c.height !== ph) { c.width = pw; c.height = ph; layers.clear(); }
+    const now = performance.now() / 1000;
+    view.dt = Math.min(MAX_FRAME, last ? now - last : 0); last = now;
+    view.t += view.dt;
+    view.calm = calmQuery.matches;
+    view.k = Math.min(pw / vw, ph / vh);
+    view.w = pw / view.k; view.h = ph / view.k;
+    view.x = (vw - view.w) / 2; view.y = (vh - view.h) / 2;
+    ctx.setTransform(view.k, 0, 0, view.k, -view.x * view.k, -view.y * view.k);
+    ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+    ctx.lineJoin = 'round'; ctx.lineCap = 'round'; ctx.textBaseline = 'alphabetic';
+    return view;
   }
 
-  // ---------- glow sprites (cached radial gradients) ----------
-  const glowCache = new Map();
-  function glowSprite(color) {
-    let c = glowCache.get(color);
-    if (c) return c;
-    const S = 64, cv = root.document ? root.document.createElement('canvas') : null;
-    if (!cv) return null;
-    cv.width = cv.height = S;
-    const g = cv.getContext('2d');
-    const grad = g.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
-    grad.addColorStop(0, FX.rgba(color, 1));
-    grad.addColorStop(0.35, FX.rgba(color, 0.55));
-    grad.addColorStop(1, FX.rgba(color, 0));
-    g.fillStyle = grad; g.fillRect(0, 0, S, S);
-    c = cv; glowCache.set(color, c); return c;
+  /** Draws `paint` once into an offscreen canvas and reuses it until the window size changes. */
+  function layer(key, w, h, paint, scale) {
+    let c = layers.get(key);
+    if (!c) {
+      const k = scale || view.k;
+      c = document.createElement('canvas');
+      c.width = Math.ceil(w * k); c.height = Math.ceil(h * k);
+      const g = c.getContext('2d');
+      g.scale(k, k); g.lineJoin = 'round'; g.lineCap = 'round';
+      paint(g, w, h);
+      layers.set(key, c);
+    }
+    return c;
   }
-  // additive-ish soft light; alpha 0..1, r = radius px
-  FX.glow = function (ctx, x, y, r, color, alpha) {
-    if (alpha <= 0 || r <= 0) return;
-    const sp = glowSprite(color);
-    if (!sp) { ctx.fillStyle = FX.rgba(color, alpha); ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill(); return; }
-    ctx.save();
-    ctx.globalAlpha = FX.clamp(alpha, 0, 1);
-    ctx.globalCompositeOperation = 'lighter';
-    ctx.drawImage(sp, x - r, y - r, r * 2, r * 2);
+
+  /** Drawing state tied to a game object, such as smoothed position. Freed with the object. */
+  function mem(obj) {
+    let m = memory.get(obj);
+    if (!m) { m = {}; memory.set(obj, m); }
+    return m;
+  }
+
+  /** Repeatable pseudo-random number in [0, 1) for a seed. */
+  function rnd(n) { const v = Math.sin(n * 127.1 + 311.7) * 43758.5453; return v - Math.floor(v); }
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  /** Frame-rate independent smoothing factor. */
+  const ease = rate => 1 - Math.exp(-rate * view.dt);
+
+  /** Additive soft light. */
+  function glow(ctx, x, y, r, color, alpha) {
+    let c = glows.get(color);
+    if (!c) {
+      c = document.createElement('canvas'); c.width = c.height = 128;
+      const g = c.getContext('2d'), gr = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+      gr.addColorStop(0, color); gr.addColorStop(1, 'rgba(0,0,0,0)');
+      g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
+      glows.set(color, c);
+    }
+    const a = ctx.globalAlpha, op = ctx.globalCompositeOperation;
+    ctx.globalAlpha = a * (alpha === undefined ? 1 : alpha); ctx.globalCompositeOperation = 'lighter';
+    ctx.drawImage(c, x - r, y - r, r * 2, r * 2);
+    ctx.globalAlpha = a; ctx.globalCompositeOperation = op;
+  }
+
+  function shadow(ctx, x, y, rx, ry, alpha) {
+    ctx.fillStyle = `rgba(0,0,0,${alpha === undefined ? 0.35 : alpha})`;
+    ctx.beginPath(); ctx.ellipse(x, y, rx, ry, 0, 0, TAU); ctx.fill();
+  }
+
+  /** Fills the current path and gives it a dark outline. */
+  function ink(ctx, fill, width, line) {
+    ctx.fillStyle = fill; ctx.fill();
+    if (width !== 0) { ctx.strokeStyle = line || '#17110f'; ctx.lineWidth = width || 1.5; ctx.stroke(); }
+  }
+
+  /** Builds a path from flat coordinates; `close` defaults to true. */
+  function poly(ctx, pts, close) {
+    ctx.beginPath(); ctx.moveTo(pts[0], pts[1]);
+    for (let i = 2; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]);
+    if (close !== false) ctx.closePath();
+  }
+
+  function disc(ctx, x, y, rx, ry) { ctx.beginPath(); ctx.ellipse(x, y, rx, ry === undefined ? rx : ry, 0, 0, TAU); }
+
+  function box(ctx, x, y, w, h, r) {
+    const q = Math.min(r || 0, w / 2, h / 2);
+    ctx.beginPath(); ctx.moveTo(x + q, y);
+    ctx.arcTo(x + w, y, x + w, y + h, q); ctx.arcTo(x + w, y + h, x, y + h, q);
+    ctx.arcTo(x, y + h, x, y, q); ctx.arcTo(x, y, x + w, y, q); ctx.closePath();
+  }
+
+  function fade(ctx, x0, y0, x1, y1, stops) {
+    const g = ctx.createLinearGradient(x0, y0, x1, y1);
+    stops.forEach((s, i) => Array.isArray(s) ? g.addColorStop(s[0], s[1]) : g.addColorStop(i / (stops.length - 1), s));
+    return g;
+  }
+
+  /**
+   * Text. Options: size, color, align, weight, font, line (outline colour),
+   * width (outline width), fit (largest width in stage units).
+   */
+  function text(ctx, str, x, y, o) {
+    let size = o.size || 16;
+    const font = () => `${o.weight || 700} ${size}px ${o.font || "'Trebuchet MS','Segoe UI',sans-serif"}`;
+    ctx.font = font(); ctx.textAlign = o.align || 'center'; ctx.textBaseline = o.base || 'middle';
+    if (o.fit) { const w = ctx.measureText(str).width; if (w > o.fit) { size *= o.fit / w; ctx.font = font(); } }
+    if (o.line) { ctx.lineJoin = 'round'; ctx.strokeStyle = o.line; ctx.lineWidth = o.width || size * 0.16; ctx.strokeText(str, x, y); }
+    ctx.fillStyle = o.color || '#fff'; ctx.fillText(str, x, y);
+  }
+
+  /** Progress bar with a glossy fill. `pct` is clamped to 0..1. */
+  function bar(ctx, x, y, w, h, pct, colors) {
+    box(ctx, x, y, w, h, h / 2); ink(ctx, 'rgba(8,6,12,.78)', 1.5, 'rgba(255,255,255,.28)');
+    const p = clamp(pct, 0, 1);
+    if (p <= 0) return;
+    ctx.save(); box(ctx, x + 2, y + 2, w - 4, h - 4, h / 2 - 2); ctx.clip();
+    ctx.fillStyle = fade(ctx, 0, y, 0, y + h, colors); ctx.fillRect(x + 2, y + 2, (w - 4) * p, h - 4);
+    ctx.fillStyle = 'rgba(255,255,255,.28)'; ctx.fillRect(x + 2, y + 2, (w - 4) * p, (h - 4) * 0.38);
     ctx.restore();
-  };
+  }
 
-  // ---------- particles ----------
-  // shape: {x,y,vx,vy,life,ttl,r,color,kind?}
-  FX.burst = function (parts, x, y, n, opt) {
-    opt = opt || {};
-    const sp = opt.speed || 160, life = opt.life || 0.5;
-    for (let i = 0; i < n; i++) {
-      const a = Math.random() * Math.PI * 2, v = sp * (0.3 + Math.random() * 0.9);
-      parts.push({
-        x, y,
-        vx: Math.cos(a) * v + (opt.vx || 0), vy: Math.sin(a) * v + (opt.vy || 0) - (opt.lift || 0),
-        life: life * (0.6 + Math.random() * 0.7), ttl: life,
-        r: (opt.r || 3) * (0.6 + Math.random() * 0.8),
-        color: Array.isArray(opt.color) ? opt.color[(Math.random() * opt.color.length) | 0] : (opt.color || '#ffd977'),
-        kind: opt.kind || 'dot', drag: opt.drag != null ? opt.drag : 0.9, grav: opt.grav || 0
-      });
+  /** Darkens the window edges. */
+  function vignette(ctx, alpha, color) {
+    const c = layer('vignette' + (color || ''), 256, 256, g => {
+      const gr = g.createRadialGradient(128, 128, 70, 128, 128, 182);
+      gr.addColorStop(0, 'rgba(0,0,0,0)'); gr.addColorStop(1, color || '#000');
+      g.fillStyle = gr; g.fillRect(0, 0, 256, 256);
+    }, 1);
+    ctx.save(); ctx.globalAlpha = alpha; ctx.drawImage(c, view.x, view.y, view.w, view.h); ctx.restore();
+  }
+
+  /**
+   * Adds a particle. Fields: x, y, vx, vy, life, size, color, g (gravity),
+   * drag, grow, kind ('dot' | 'spark' | 'smoke' | 'chunk' | 'ring' | 'text'), str.
+   */
+  function emit(p) {
+    if (parts.length >= MAX_PARTICLES) parts.shift();
+    p.max = p.life; p.rot = p.rot || Math.random() * TAU; p.spin = p.spin === undefined ? (Math.random() - 0.5) * 12 : p.spin;
+    parts.push(p);
+  }
+
+  /** Emits `n` copies in random directions. `speed` is the largest launch speed. */
+  function burst(n, speed, base) {
+    const count = view.calm ? Math.ceil(n / 3) : n;
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * TAU, v = speed * (0.35 + Math.random() * 0.65);
+      emit(Object.assign({}, base, { vx: Math.cos(a) * v + (base.vx || 0), vy: Math.sin(a) * v + (base.vy || 0),
+        life: base.life * (0.6 + Math.random() * 0.6), size: base.size * (0.6 + Math.random() * 0.8) }));
     }
-  };
-  FX.stepParts = function (parts, dt) {
-    for (let i = parts.length - 1; i >= 0; i--) {
-      const p = parts[i];
-      p.life -= dt; if (p.life <= 0) { parts.splice(i, 1); continue; }
-      p.x += p.vx * dt; p.y += p.vy * dt;
-      p.vx *= Math.pow(p.drag, dt * 60); p.vy = p.vy * Math.pow(p.drag, dt * 60) + p.grav * dt;
-    }
-  };
-  FX.drawParts = function (ctx, parts, opt) {
-    opt = opt || {};
-    const additive = opt.additive !== false;
+  }
+
+  /** Moves and draws all particles in the current coordinate space. */
+  function particles(ctx) {
+    const dt = view.dt;
+    parts = parts.filter(p => (p.life -= dt) > 0);
     for (const p of parts) {
-      const a = FX.clamp(p.life / (p.ttl || p.life || 1), 0, 1);
+      const drag = Math.exp(-(p.drag || 0) * dt);
+      p.vx = (p.vx || 0) * drag; p.vy = (p.vy || 0) * drag + (p.g || 0) * dt;
+      p.x += p.vx * dt; p.y += p.vy * dt; p.rot += p.spin * dt; p.size += (p.grow || 0) * dt;
+      const f = p.life / p.max, size = Math.max(0.1, p.size);
+      ctx.save();
       if (p.kind === 'spark') {
-        ctx.save(); ctx.globalCompositeOperation = additive ? 'lighter' : 'source-over';
-        ctx.globalAlpha = a; ctx.strokeStyle = p.color; ctx.lineWidth = Math.max(1, p.r * 0.5);
-        ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x - p.vx * 0.03, p.y - p.vy * 0.03); ctx.stroke();
-        ctx.restore();
+        ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = Math.min(1, f * 1.6);
+        const len = Math.hypot(p.vx, p.vy) || 1, l = Math.min(26, len * 0.05 + size);
+        ctx.strokeStyle = p.color; ctx.lineWidth = size * f; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x - p.vx / len * l, p.y - p.vy / len * l); ctx.stroke();
       } else if (p.kind === 'smoke') {
-        ctx.save(); ctx.globalAlpha = a * 0.35;
-        ctx.fillStyle = p.color; ctx.beginPath(); ctx.arc(p.x, p.y, p.r * (1.6 - a * 0.6), 0, 7); ctx.fill();
-        ctx.restore();
-      } else if (p.kind === 'glow') {
-        FX.glow(ctx, p.x, p.y, p.r * (0.5 + a), p.color, a * (opt.alpha || 0.8));
+        ctx.globalAlpha = f * (p.alpha || 0.35); ctx.fillStyle = p.color; disc(ctx, p.x, p.y, size); ctx.fill();
+      } else if (p.kind === 'chunk') {
+        ctx.globalAlpha = Math.min(1, f * 2.5); ctx.translate(p.x, p.y); ctx.rotate(p.rot);
+        ctx.fillStyle = p.color; ctx.fillRect(-size, -size * 0.6, size * 2, size * 1.2);
+        ctx.fillStyle = 'rgba(0,0,0,.25)'; ctx.fillRect(-size, 0, size * 2, size * 0.6);
+      } else if (p.kind === 'ring') {
+        ctx.globalAlpha = f; ctx.strokeStyle = p.color; ctx.lineWidth = (p.width || 5) * f; disc(ctx, p.x, p.y, size); ctx.stroke();
+      } else if (p.kind === 'text') {
+        ctx.globalAlpha = Math.min(1, f * 2);
+        text(ctx, p.str, p.x, p.y, { size, color: p.color, line: 'rgba(0,0,0,.75)' });
       } else {
-        ctx.save(); ctx.globalAlpha = a;
-        ctx.fillStyle = p.color;
-        ctx.beginPath(); ctx.arc(p.x, p.y, Math.max(0.5, p.r * (0.5 + a * 0.5)), 0, 7); ctx.fill();
-        ctx.restore();
+        ctx.globalAlpha = Math.min(1, f * 2); ctx.fillStyle = p.color; disc(ctx, p.x, p.y, size * (0.4 + f * 0.6)); ctx.fill();
       }
+      ctx.restore();
     }
-  };
-
-  // ---------- text / bars ----------
-  FX.text = function (ctx, str, x, y, size, color, o) {
-    o = o || {};
-    ctx.save();
-    ctx.font = (o.bold ? 'bold ' : '') + size + 'px ' + (o.font || "'Trebuchet MS','Segoe UI',sans-serif");
-    ctx.textAlign = o.align || 'center';
-    ctx.textBaseline = o.baseline || 'middle';
-    if (o.alpha != null) ctx.globalAlpha = o.alpha;
-    if (o.stroke) {
-      ctx.lineWidth = o.strokeWidth || Math.max(2, size / 7);
-      ctx.strokeStyle = o.strokeColor || 'rgba(0,0,0,0.75)';
-      ctx.lineJoin = 'round';
-      ctx.strokeText(str, x, y);
-    }
-    if (o.shadow) {
-      ctx.shadowColor = o.shadowColor || 'rgba(0,0,0,0.6)';
-      ctx.shadowBlur = o.shadowBlur || size / 3;
-      ctx.shadowOffsetY = o.shadowOffsetY != null ? o.shadowOffsetY : size / 10;
-    }
-    ctx.fillStyle = color || '#f0e6d2';
-    ctx.fillText(str, x, y);
-    ctx.restore();
-  };
-
-  FX.bar = function (ctx, x, y, w, h, pct, o) {
-    o = o || {};
-    pct = FX.clamp(pct, 0, 1);
-    const r = o.radius != null ? o.radius : h / 2;
-    ctx.save();
-    ctx.fillStyle = o.bg || 'rgba(0,0,0,0.55)';
-    roundRect(ctx, x, y, w, h, r); ctx.fill();
-    if (pct > 0) {
-      const grad = ctx.createLinearGradient(x, y, x, y + h);
-      grad.addColorStop(0, o.fg2 || o.fg || '#7ee08a');
-      grad.addColorStop(1, o.fg || '#4a9a55');
-      ctx.fillStyle = grad;
-      roundRect(ctx, x + 1.5, y + 1.5, Math.max(3, (w - 3) * pct), h - 3, Math.max(1, r - 1.5)); ctx.fill();
-    }
-    ctx.restore();
-  };
-
-  function roundRect(ctx, x, y, w, h, r) {
-    r = Math.min(r, w / 2, h / 2);
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.arcTo(x + w, y, x + w, y + h, r);
-    ctx.arcTo(x + w, y + h, x, y + h, r);
-    ctx.arcTo(x, y + h, x, y, r);
-    ctx.arcTo(x, y, x + w, y, r);
-    ctx.closePath();
   }
-  FX.roundRect = roundRect;
 
-  // ---------- screen dressing ----------
-  FX.vignette = function (ctx, w, h, strength, color) {
-    strength = strength == null ? 0.4 : strength;
-    const c = color || '0,0,0';
-    const g = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.35, w / 2, h / 2, Math.max(w, h) * 0.75);
-    g.addColorStop(0, `rgba(${c},0)`);
-    g.addColorStop(1, `rgba(${c},${strength})`);
-    ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
-  };
+  function clear() { parts = []; }
 
-  // darkness overlay then light holes (call FX.darkness, draw scene lights via FX.light)
-  FX.darkness = function (ctx, w, h, a) {
-    ctx.save();
-    ctx.fillStyle = `rgba(4,6,14,${a})`;
-    ctx.fillRect(0, 0, w, h);
-    ctx.restore();
-  };
-  // erases part of the darkness -> warm light pool. strength 0..1
-  FX.light = function (ctx, x, y, r, strength) {
-    if (strength <= 0 || r <= 0) return;
-    ctx.save();
-    ctx.globalCompositeOperation = 'destination-out';
-    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
-    g.addColorStop(0, `rgba(0,0,0,${strength})`);
-    g.addColorStop(0.6, `rgba(0,0,0,${strength * 0.55})`);
-    g.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = g;
-    ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
-    ctx.restore();
-  };
-
-  // soft drop shadow for panels
-  FX.panel = function (ctx, x, y, w, h, o) {
-    o = o || {};
-    ctx.save();
-    FX.roundRect(ctx, x, y, w, h, o.radius || 10);
-    ctx.fillStyle = o.fill || 'rgba(10,12,24,0.82)';
-    ctx.fill();
-    ctx.strokeStyle = o.border || 'rgba(255,255,255,0.14)';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    ctx.restore();
-  };
-
-  root.FX = FX;
-  if (typeof module !== 'undefined' && module.exports) module.exports = FX;
-})(typeof window !== 'undefined' ? window : globalThis);
+  root.FX = { TAU, view, begin, layer, mem, rnd, lerp, clamp, ease, glow, shadow, ink, poly, disc, box, fade, text, bar, vignette, emit, burst, particles, clear };
+})(window);
