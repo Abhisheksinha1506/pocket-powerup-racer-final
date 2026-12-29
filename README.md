@@ -8,6 +8,9 @@ Top-down combat racer with eight power-ups. Final set: 21 events, 17 circuits an
 
 **Play it:** https://pocket-powerup-racer-final.vercel.app
 
+
+![pocket-powerup-racer-final Architecture](docs/architecture.svg)
+
 ## Features
 
 - **Car classes and health** — vehicles span Class C through
